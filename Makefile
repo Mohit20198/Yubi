@@ -7,12 +7,19 @@ generate:
 	$(PYTHONPATH_ENV) $(PYTHON) -m voiceaudit.generator --out-dir data
 
 run: generate
+	rm -f results/ledger.db*
 	$(PYTHONPATH_ENV) $(PYTHON) -m voiceaudit.pipeline \
 		--calls data/test_heldout_calls.jsonl \
 		--policy policies/policy_v1.yaml \
 		--db results/ledger.db \
 		--out results/verdicts.jsonl \
 		--workers 2
+	$(PYTHONPATH_ENV) $(PYTHON) -m voiceaudit.monitor \
+		--verdicts results/verdicts.jsonl \
+		--out results/monitor.json
+	$(PYTHONPATH_ENV) $(PYTHON) -m voiceaudit.metrics
+	$(PYTHONPATH_ENV) $(PYTHON) -m voiceaudit.bench
+	$(PYTHONPATH_ENV) $(PYTHON) -m voiceaudit.report
 
 test:
 	$(PYTHONPATH_ENV) $(PYTHON) -m pytest -v tests/
@@ -22,4 +29,4 @@ docker-check:
 	docker run --rm voiceaudit:check
 
 bench:
-	@echo "Benchmarking will be added in Phase D"
+	$(PYTHONPATH_ENV) $(PYTHON) -m voiceaudit.bench

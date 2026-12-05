@@ -1,16 +1,16 @@
-"""Per-rule precision/recall/F1 evaluation, hard-negative analysis, and error listing."""
+"""Per-rule precision/recall/F1 evaluation, Tier 2 calibration (ECE), and error listing."""
 
 from __future__ import annotations
 
 import argparse
 import json
-from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from voiceaudit.pipeline import load_jsonl, run_pipeline
+from voiceaudit.pipeline import ensure_tier2_model, load_jsonl, run_pipeline
 from voiceaudit.policy import load_policy
 from voiceaudit.schema import GroundTruthLabel, Verdict
+from voiceaudit.tier2 import SEMANTIC_RULES, Tier2ModelBundle, compute_calibration_ece
 
 
 def compute_rule_metrics(
@@ -115,6 +115,20 @@ def compute_rule_metrics(
     micro_r = tot_tp / (tot_tp + tot_fn) if (tot_tp + tot_fn) > 0 else 1.0
     micro_f1 = (2 * micro_p * micro_r / (micro_p + micro_r)) if (micro_p + micro_r) > 0 else 0.0
 
+    y_true_cal: List[int] = []
+    y_prob_cal: List[float] = []
+    for call_id, lbl in sorted(label_by_id.items()):
+        verdict = verdict_by_id.get(call_id)
+        if verdict is None:
+            continue
+        probs = verdict.metadata.get("tier2_probs", {})
+        if not probs:
+            continue
+        for r in SEMANTIC_RULES:
+            if r in probs and r in counts:
+                y_true_cal.append(1 if r in lbl.violated_rules else 0)
+                y_prob_cal.append(float(probs[r]))
+
     return {
         "n_calls": len(label_by_id),
         "per_rule": per_rule,
@@ -131,6 +145,7 @@ def compute_rule_metrics(
             "false_positives": hard_neg_fp,
             "fp_rate": round(hard_neg_fp / hard_neg_total, 4) if hard_neg_total else 0.0,
         },
+        "tier2_calibration": compute_calibration_ece(y_true_cal, y_prob_cal),
         "false_negatives": false_negatives,
         "false_positives": false_positives,
     }
@@ -169,9 +184,12 @@ def evaluate_dataset(
     db_path: str | Path,
     workers: int = 1,
     rules: Optional[List[str]] = None,
+    tier2_bundle: Optional[Tier2ModelBundle] = None,
 ) -> Dict[str, Any]:
     policy = load_policy(policy_path)
-    verdicts = run_pipeline(calls, policy=policy, db_path=db_path, workers=workers)
+    verdicts = run_pipeline(
+        calls, policy=policy, db_path=db_path, workers=workers, tier2_bundle=tier2_bundle
+    )
     return compute_rule_metrics(verdicts, labels, rules=rules)
 
 
@@ -194,6 +212,9 @@ def format_metrics_table(name: str, report: Dict[str, Any]) -> str:
     lines.append(
         f"Hard negatives: {hn['false_positives']}/{hn['total']} FP (rate={hn['fp_rate']:.4f})"
     )
+    cal = report.get("tier2_calibration", {})
+    if cal and cal.get("bins"):
+        lines.append(f"Tier 2 ECE: {cal['ece']:.4f}")
     return "\n".join(lines)
 
 
@@ -204,13 +225,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--gold", default="tests/gold/gold_cases.jsonl")
     parser.add_argument("--out", default="results/metrics.json")
     parser.add_argument("--tmp-db-dir", default="results/eval_dbs")
+    parser.add_argument("--tier2-model", default="results/tier2_model.joblib")
     parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args(argv)
 
     data_dir = Path(args.data_dir)
     tmp_db_dir = Path(args.tmp_db_dir)
     tmp_db_dir.mkdir(parents=True, exist_ok=True)
+    all_rules = ["R01", "R02", "R03", "R04", "R05", "R06", "R07", "R08", "R09"]
     tier1_rules = ["R01", "R02", "R03", "R04", "R05", "R06"]
+
+    model_path = ensure_tier2_model(
+        data_dir / "train_calls.jsonl",
+        data_dir / "train_labels.jsonl",
+        args.tier2_model,
+    )
+    bundle = Tier2ModelBundle.load(model_path) if model_path else None
 
     results: Dict[str, Any] = {}
 
@@ -224,7 +254,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         if db.exists():
             db.unlink()
         rep = evaluate_dataset(
-            calls, labels, args.policy, db, workers=args.workers, rules=tier1_rules
+            calls,
+            labels,
+            args.policy,
+            db,
+            workers=args.workers,
+            rules=all_rules,
+            tier2_bundle=bundle,
         )
         results[split] = rep
         print(format_metrics_table(split, rep))
@@ -237,7 +273,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         if db.exists():
             db.unlink()
         gold_rep = evaluate_dataset(
-            gold_calls, gold_labels, args.policy, db, workers=args.workers, rules=tier1_rules
+            gold_calls,
+            gold_labels,
+            args.policy,
+            db,
+            workers=args.workers,
+            rules=tier1_rules,
+            tier2_bundle=bundle,
         )
         results["gold"] = gold_rep
         print(format_metrics_table("gold_50_handwritten", gold_rep))

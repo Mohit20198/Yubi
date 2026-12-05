@@ -11,9 +11,10 @@ from hypothesis import strategies as st
 from voiceaudit.generator import generate_split
 from voiceaudit.pipeline import run_pipeline
 from voiceaudit.policy import load_policy
-from voiceaudit.schema import Call, Turn, VerdictStatus
+from voiceaudit.schema import Call, Severity, Turn, VerdictStatus, Violation
 from voiceaudit.store import VerdictStore
 from voiceaudit.tier1 import run_tier1
+from voiceaudit.tier2 import enforce_monotonicity
 
 POLICY_PATH = Path(__file__).resolve().parents[1] / "policies" / "policy_v1.yaml"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -197,3 +198,46 @@ def test_invariant_9_negation_safety_property(neg: str, promise: str):
         ],
     )
     assert not any(v.rule_id == "R04" for v in run_tier1(call, policy))
+
+
+def test_invariant_5_monotonicity_tier2_cannot_remove_tier1_critical_high():
+    t1_critical = Violation(
+        rule_id="R01",
+        severity=Severity.CRITICAL,
+        turn_index=2,
+        evidence_span="9876543210",
+        tier=1,
+        confidence=0.96,
+    )
+    t1_high = Violation(
+        rule_id="R02",
+        severity=Severity.HIGH,
+        turn_index=0,
+        evidence_span="missing_ai_identity",
+        tier=1,
+        confidence=0.95,
+    )
+    t2_medium = Violation(
+        rule_id="R09",
+        severity=Severity.MEDIUM,
+        turn_index=3,
+        evidence_span="special discount",
+        tier=2,
+        confidence=0.72,
+    )
+    # Even if Tier 2 proposes a lower-severity R01 or omits R01/R02, Tier 1 CRITICAL/HIGH stay untouched
+    t2_attempt_downgrade = Violation(
+        rule_id="R01",
+        severity=Severity.LOW,
+        turn_index=2,
+        evidence_span="9876543210",
+        tier=2,
+        confidence=0.40,
+    )
+    merged = enforce_monotonicity([t1_critical, t1_high], [t2_medium, t2_attempt_downgrade])
+    by_rule = {v.rule_id: v for v in merged}
+    assert set(by_rule.keys()) == {"R01", "R02", "R09"}
+    assert by_rule["R01"].severity == Severity.CRITICAL
+    assert by_rule["R01"].tier == 1
+    assert by_rule["R02"].severity == Severity.HIGH
+    assert by_rule["R02"].tier == 1

@@ -64,7 +64,7 @@ def test_worker_timeout_fails_closed(tmp_path: Path, monkeypatch):
             return False
 
         def submit(self, fn, arg_tuple):
-            raw_call, _pol, _idx = arg_tuple
+            raw_call = arg_tuple[0]
             return _FakeFuture(raw_call["call_id"], raw_call)
 
     monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", _FakePool)

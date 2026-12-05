@@ -1,4 +1,4 @@
-"""End-to-end audit pipeline: validate -> dedupe -> Tier 1 -> (Tier 2) -> fail-closed store."""
+"""End-to-end audit pipeline: validate -> dedupe -> Tier 1 -> Tier 2 -> monotonicity -> fail-closed store."""
 
 from __future__ import annotations
 
@@ -15,8 +15,23 @@ from voiceaudit.policy import Policy, load_policy
 from voiceaudit.schema import Call, Verdict, VerdictStatus
 from voiceaudit.store import VerdictStore, compute_payload_hash
 from voiceaudit.tier1 import run_tier1
+from voiceaudit.tier2 import (
+    Tier2ModelBundle,
+    enforce_monotonicity,
+    run_tier2,
+    should_escalate,
+)
 
 _FIXED_AUDIT_TS = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+_WORKER_BUNDLE_CACHE: Dict[str, Tier2ModelBundle] = {}
+
+
+def _get_worker_bundle(model_path: Optional[str]) -> Optional[Tier2ModelBundle]:
+    if not model_path:
+        return None
+    if model_path not in _WORKER_BUNDLE_CACHE:
+        _WORKER_BUNDLE_CACHE[model_path] = Tier2ModelBundle.load(model_path)
+    return _WORKER_BUNDLE_CACHE[model_path]
 
 
 def _extract_call_id(raw: Any, fallback_idx: int) -> str:
@@ -48,6 +63,7 @@ def audit_single_raw(
     policy: Policy,
     fallback_idx: int = 0,
     tier1_fn: Optional[Callable[[Call, Policy], Any]] = None,
+    tier2_bundle: Optional[Tier2ModelBundle] = None,
 ) -> Tuple[Verdict, str]:
     """
     Audit a single raw call dictionary. Fail-closed on any validation error,
@@ -78,17 +94,41 @@ def audit_single_raw(
             )
 
         t1_runner = tier1_fn or run_tier1
-        violations = list(t1_runner(call, policy))
-        status = VerdictStatus.VIOLATION if violations else VerdictStatus.PASS
+        tier1_violations = list(t1_runner(call, policy))
+
+        tier2_invoked = False
+        judge_invoked = False
+        escalation_reasons: List[str] = []
+        tier2_probs: Dict[str, float] = {}
+        final_violations = tier1_violations
+
+        if tier2_bundle is not None and policy.semantic_rules():
+            esc = should_escalate(call, tier1_violations, policy)
+            if esc.escalate:
+                tier2_invoked = True
+                escalation_reasons = esc.reasons
+                t2_violations, judge_invoked, tier2_probs = run_tier2(
+                    call, policy, tier2_bundle
+                )
+                final_violations = enforce_monotonicity(tier1_violations, t2_violations)
+
+        status = VerdictStatus.VIOLATION if final_violations else VerdictStatus.PASS
 
         verdict = Verdict(
             call_id=call.call_id,
             status=status,
-            violations=violations,
+            violations=final_violations,
             policy_version=policy.policy_version,
             audited_at=_FIXED_AUDIT_TS,
             pipeline_version=PIPELINE_VERSION,
-            metadata={"agent_id": call.agent_id, "turn_count": len(call.turns)},
+            tier2_invoked=tier2_invoked,
+            judge_invoked=judge_invoked,
+            metadata={
+                "agent_id": call.agent_id,
+                "turn_count": len(call.turns),
+                "escalation_reasons": escalation_reasons,
+                "tier2_probs": {k: round(v, 4) for k, v in tier2_probs.items()},
+            },
         )
         return verdict, payload_hash
     except Exception as exc:
@@ -102,9 +142,10 @@ def audit_single_raw(
         )
 
 
-def _worker_audit_item(args: Tuple[Any, Policy, int]) -> Tuple[Verdict, str]:
-    raw_call, policy, idx = args
-    return audit_single_raw(raw_call, policy, fallback_idx=idx)
+def _worker_audit_item(args: Tuple[Any, Policy, int, Optional[str]]) -> Tuple[Verdict, str]:
+    raw_call, policy, idx, model_path = args
+    bundle = _get_worker_bundle(model_path)
+    return audit_single_raw(raw_call, policy, fallback_idx=idx, tier2_bundle=bundle)
 
 
 def run_pipeline(
@@ -114,6 +155,8 @@ def run_pipeline(
     workers: int = 1,
     per_call_timeout_sec: Optional[float] = None,
     tier1_fn: Optional[Callable[[Call, Policy], Any]] = None,
+    tier2_bundle: Optional[Tier2ModelBundle] = None,
+    tier2_model_path: Optional[str | Path] = None,
 ) -> List[Verdict]:
     """
     Audit a batch of raw calls and persist verdicts into SQLite ledger.
@@ -126,17 +169,21 @@ def run_pipeline(
         else policy.pipeline.per_call_timeout_sec
     )
 
+    if tier2_bundle is None and tier2_model_path is not None and Path(tier2_model_path).exists():
+        tier2_bundle = Tier2ModelBundle.load(tier2_model_path)
+
+    model_path_str: Optional[str] = None
+    if tier2_model_path is not None and Path(tier2_model_path).exists():
+        model_path_str = str(tier2_model_path)
+
     indexed_items = list(enumerate(calls))
-    # Sort input items deterministically by extracted call_id (preserving original idx on tie)
     indexed_items.sort(key=lambda pair: (_extract_call_id(pair[1], pair[0]), pair[0]))
 
     results: List[Tuple[Verdict, str]] = []
 
-    if workers <= 1 or tier1_fn is not None:
-        # Sequential execution (or custom injected tier1_fn in unit tests)
+    if workers <= 1 or tier1_fn is not None or (tier2_bundle is not None and model_path_str is None):
         for idx, raw_call in indexed_items:
             cid = _extract_call_id(raw_call, idx)
-            # Check idempotent cache before running if already ingested with exact hash
             try:
                 p_hash = compute_payload_hash(
                     raw_call if isinstance(raw_call, dict) else {"raw": str(raw_call)}
@@ -151,13 +198,21 @@ def run_pipeline(
                     results.append((existing_v, p_hash))
                     continue
 
-            results.append(audit_single_raw(raw_call, policy, fallback_idx=idx, tier1_fn=tier1_fn))
+            results.append(
+                audit_single_raw(
+                    raw_call,
+                    policy,
+                    fallback_idx=idx,
+                    tier1_fn=tier1_fn,
+                    tier2_bundle=tier2_bundle,
+                )
+            )
     else:
         ctx = multiprocessing.get_context("spawn")
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
             future_map: List[Tuple[concurrent.futures.Future[Tuple[Verdict, str]], Any, int]] = []
             for idx, raw_call in indexed_items:
-                fut = pool.submit(_worker_audit_item, (raw_call, policy, idx))
+                fut = pool.submit(_worker_audit_item, (raw_call, policy, idx, model_path_str))
                 future_map.append((fut, raw_call, idx))
 
             for fut, raw_call, idx in future_map:
@@ -188,7 +243,6 @@ def run_pipeline(
         saved, _ = store.upsert_verdict(verdict, p_hash)
         stored_verdicts.append(saved)
 
-    # Return deterministically ordered by call_id
     stored_verdicts.sort(key=lambda v: v.call_id)
     return stored_verdicts
 
@@ -207,6 +261,23 @@ def load_jsonl(path: str | Path) -> List[Dict[str, Any]]:
     return records
 
 
+def ensure_tier2_model(
+    train_calls: str | Path = "data/train_calls.jsonl",
+    train_labels: str | Path = "data/train_labels.jsonl",
+    model_out: str | Path = "results/tier2_model.joblib",
+) -> Optional[Path]:
+    tc = Path(train_calls)
+    tl = Path(train_labels)
+    mp = Path(model_out)
+    if tc.exists() and tl.exists():
+        bundle = Tier2ModelBundle.train_from_jsonl(tc, tl)
+        bundle.save(mp)
+        return mp
+    if mp.exists():
+        return mp
+    return None
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run VoiceAudit pipeline on JSONL calls.")
     parser.add_argument("--calls", required=True, help="Path to calls.jsonl")
@@ -214,12 +285,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--db", default="results/ledger.db", help="Path to SQLite ledger DB")
     parser.add_argument("--out", default="results/verdicts.jsonl", help="Path to output verdicts JSONL")
     parser.add_argument("--workers", type=int, default=None, help="Number of worker processes")
+    parser.add_argument("--train-calls", default="data/train_calls.jsonl")
+    parser.add_argument("--train-labels", default="data/train_labels.jsonl")
+    parser.add_argument("--tier2-model", default="results/tier2_model.joblib")
+    parser.add_argument("--no-tier2", action="store_true")
     args = parser.parse_args(argv)
 
     policy = load_policy(args.policy)
     workers = args.workers if args.workers is not None else policy.pipeline.default_workers
     calls = load_jsonl(args.calls)
-    verdicts = run_pipeline(calls, policy=policy, db_path=args.db, workers=workers)
+
+    model_path = None
+    if not args.no_tier2:
+        model_path = ensure_tier2_model(args.train_calls, args.train_labels, args.tier2_model)
+
+    verdicts = run_pipeline(
+        calls,
+        policy=policy,
+        db_path=args.db,
+        workers=workers,
+        tier2_model_path=model_path,
+    )
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -232,12 +318,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     pass_cnt = sum(1 for v in verdicts if v.status == VerdictStatus.PASS)
     viol_cnt = sum(1 for v in verdicts if v.status == VerdictStatus.VIOLATION)
     rev_cnt = sum(1 for v in verdicts if v.status == VerdictStatus.NEEDS_REVIEW)
+    t2_cnt = sum(1 for v in verdicts if v.tier2_invoked)
+    j_cnt = sum(1 for v in verdicts if v.judge_invoked)
 
     print("=== VoiceAudit Pipeline Summary ===")
     print(f"Policy version : {policy.policy_version}")
     print(f"Calls processed: {len(calls)} (workers={workers})")
     print(f"Ledger counts  : ingested={ing_cnt}, verdicts={vrd_cnt}")
     print(f"Statuses       : PASS={pass_cnt}, VIOLATION={viol_cnt}, NEEDS_REVIEW={rev_cnt}")
+    print(f"Escalations    : tier2_invoked={t2_cnt}, judge_invoked={j_cnt}")
     return 0
 
 
