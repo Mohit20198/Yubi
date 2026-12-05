@@ -60,7 +60,7 @@ calls.jsonl
    - `gold_046` (`R06` FN): Hinglish opt-out `"band karo call karna"` is not in `R06` `opt_out_patterns`.
    - `gold_002` (`R02` FP): Hinglish disclosure `"record ki ja rahi hai"` misses English `record(?:ed|ing)`.
    - `gold_033` (`R03` FN): `"monthly installment of 3500 is unpaid"` misses `emi`/`overdue balance` patterns.
-5. **Multiprocessing slowdown & 10x bottleneck (`results/bench.json`):** Measured on Apple M2 (Python 3.9.6, `N=1000`), throughput drops slightly across workers (`367.90 -> 355.25 -> 347.21 calls/sec` at `1/2/4` workers) because per-call audit work is only ~`1.1–1.4 ms`, so `spawn` process/IPC overhead dominates; the real 10x–100x bottleneck is SQLite single-writer transaction contention.
+5. **Multiprocessing slowdown & 10x bottleneck (`results/bench.json`):** Measured on Apple M2 (Python 3.9.6, `N=1000`), throughput ranged `336–374 calls/sec` across runs (`373.64 / 336.72 / 343.83 calls/sec` at `1/2/4` workers in `bench.json`) and did not scale with workers because per-call audit work is only ~`1.1–1.4 ms`, so `spawn` process/IPC overhead dominates; the real 10x–100x bottleneck is SQLite single-writer transaction contention.
 
 ## Repository Structure
 
