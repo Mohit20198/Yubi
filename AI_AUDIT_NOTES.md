@@ -13,3 +13,13 @@ Running log of AI-generated logic flaws, diagnostics, and fixes discovered durin
 - **What was wrong**: In `src/voiceaudit/generator.py`, the `R06_opt_out_ignored` scenario appended an agent `due` turn (`"Your overdue balance is Rs. 12,450..."`) without any prior identity verification, while labeling `violated_rules = ["R06"]` only.
 - **How it was diagnosed**: Running `metrics.py` on `dev` flagged 4 `R03` false positives (`precision = 0.6364`), all originating from `R06_opt_out_ignored` calls where the transcript genuinely violated `R03`.
 - **How it was fixed**: Replaced the final `due` turn in `R06_opt_out_ignored` with a non-sensitive continuation (`"We still need to schedule your callback for this week."`) so the generated transcript violates `R06` only as labeled.
+
+### Entry 3: Worker timeout mock failed after `_worker_audit_item` tuple signature changed
+- **What was wrong**: When integrating Tier 2 model paths into `src/voiceaudit/pipeline.py`, `_worker_audit_item` changed from a 3-tuple `(raw_call, policy, idx)` to a 4-tuple `(raw_call, policy, idx, model_path_str)`, while `_FakePool.submit` in `tests/test_pipeline_faults.py` still unpacked 3 elements.
+- **How it was diagnosed**: Running `make test` exited with code 2 (`ValueError: too many values to unpack (expected 3)` in `test_worker_timeout_fails_closed`).
+- **How it was fixed**: Updated `_FakePool.submit` in `tests/test_pipeline_faults.py` to read `raw_call = arg_tuple[0]`, after which all 27 tests passed.
+
+### Entry 4: Stale SQLite ledger across generator update triggered false `NEEDS_REVIEW=8`
+- **What was wrong**: After modifying the `R06_opt_out_ignored` transcript template in `generator.py`, running `make run` without clearing `results/ledger.db` reused the Phase A ledger, causing the `duplicate_call_id_conflict` check to flag the 8 regenerated `test_heldout` calls as `NEEDS_REVIEW`.
+- **How it was diagnosed**: Observed `NEEDS_REVIEW=8` in `make run` summary immediately after `make generate` regenerated `test_heldout_calls.jsonl` with identical `call_id`s and updated turn text.
+- **How it was fixed**: Added `rm -f results/ledger.db*` before `pipeline` in the `Makefile` `run` target so `make run` starts from a clean sample ledger while `tests/test_invariants.py` and `tests/test_adversarial.py` explicitly test idempotent retries and conflict detection.
