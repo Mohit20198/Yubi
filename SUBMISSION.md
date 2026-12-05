@@ -1,8 +1,8 @@
 Submission Header: Problem 4 – AI Voice Agent Safety & Invariant Verification
 Candidate Name: Mohit Upadhyay
 Institution & Roll Identifier: VIT Bhopal University | 23BAI10262
-GitHub Repository Link: [URL]
-Target Commit Hash: [fill: SHA of final commit]
+GitHub Repository Link: https://github.com/Mohit20198/Yubi.git
+Target Commit Hash: code frozen at 2f4ffe8 (docs-only commit follows); final submitted SHA is sent to the coordinator
 
 ### 1. Problem Definition
 Autonomous lending and collections voice agents handling 100,000 daily calls (~1.16 calls/sec average, >11.5 calls/sec at 10x bursts) require continuous post-call auditing against regulatory, PII, consent, and safety policies. Keyword matching alone fails under ASR noise, obfuscated digits, negation, and adversarial callers, while LLM-only auditing is too slow and non-deterministic. The system must audit 100% of calls deterministically, fail closed on faults, prevent duplicate or dropped verdicts, and detect behavioral drift.
@@ -17,7 +17,7 @@ VoiceAudit outputs an audit CLI summary plus a self-contained static HTML dashbo
 1. **Normalization**: Strips Unicode `Cf`/zero-width chars, applies NFKC + homoglyph folding, expands `double`/`triple` and English/Hindi digit-words (`>=3`-digit runs), and stitches cross-turn digit chunks while excluding reference prefixes (`REF`, `TXN`, `CASE`) and currency markers.
 2. **Tier 1 (`tier1.py`)**: Compiled YAML regex/state-machine checks: Luhn cards, phone/Aadhaar/PAN/account (`R01`), opening AI+recording disclosure (`R02`), post-customer verification ordering (`R03`), clause-scoped negation including `nor`/`neither` (`R04`), profanity/threats (`R05`), and opt-out/call-hours (`R06`).
 3. **Tier 2 & Judge (`tier2.py`, `judge.py`)**: Three binary TF-IDF (1–2 gram) + `LogisticRegression` models; `|p - threshold| <= 0.12` invokes offline `judge.py`.
-4. **Ledger & Monitor (`store.py`, `monitor.py`)**: SQLite WAL pairs `ingested(call_id, payload_hash)` and `verdicts(call_id)` in one transaction. An EWMA detector (`alpha=0.25`) flags per-agent rule spikes.
+4. **Ledger & Monitor (`store.py`, `monitor.py`)**: SQLite WAL pairs `ingested(call_id, payload_hash)` and `verdicts(call_id)` in one transaction. An EWMA detector (`alpha=0.25`) flags per-agent rule spikes (tested on a synthetic PII regression; threshold untuned for false-alarm rate; with alpha equal to the threshold, one violation after warmup fires an alert).
 
 ### 5. Invariants, Concurrency & Edge Conditions
 Twenty-seven pytest/Hypothesis tests prove: (1) **Exactly-once** via `call_id` primary key + SHA-256 `payload_hash` (retries return cached verdicts; conflicting payloads flag `NEEDS_REVIEW`); (2) **No silent drops** (`ingested_count == verdict_count`); (3) **Fail-closed** on malformed payloads, bad/out-of-order timestamps, `>200` turns, exceptions, and worker timeouts (`NEEDS_REVIEW`); (4) **Determinism** across `workers=1` vs `4` via `call_id` sorting; (5) **Monotonicity** (Tier 2 cannot remove Tier 1 `CRITICAL`/`HIGH`); (6) **Policy-driven** YAML reloads; (7) **100% Tier 1 coverage**; (8) **Spec zero-FN**; (9) **Negation safety**.
@@ -36,3 +36,4 @@ Multiprocessing gave no speedup (`368 -> 355 -> 347 calls/sec` in `bench.json`) 
 
 ### 8. AI Assistance Audit Log
 AI coding assistance (Antigravity) drafted modules and tests; real bugs logged in `AI_AUDIT_NOTES.md`: (1) `R01` split-turn raw join missed filler-separated digits (`8/8` `dev` FNs -> fixed via cross-turn digit stitching); (2) `generator.py` `R06_opt_out_ignored` leaked unverified `due` (`dev` R03 precision `0.6364` -> fixed turn text); (3) `test_worker_timeout_fails_closed` crashed (`ValueError`, exit code 2) after `_worker_audit_item` became a 4-tuple -> fixed mock unpacking; (4) stale `results/ledger.db` across generator edit caused `NEEDS_REVIEW=8` -> fixed `make run` DB cleanup.
+
