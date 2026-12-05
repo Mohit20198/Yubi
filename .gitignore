@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.db
+*.db-wal
+*.db-shm
+.pytest_cache/
+.hypothesis/
+results/*.json
+results/*.jsonl
+results/*.html
+results/*.db*
+results/*.joblib

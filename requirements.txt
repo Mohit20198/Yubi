@@ -1,0 +1,8 @@
+pydantic==2.9.2
+PyYAML==6.0.2
+scikit-learn==1.5.2
+numpy==1.26.4
+scipy==1.13.1
+joblib==1.4.2
+pytest==8.3.3
+hypothesis==6.115.0
