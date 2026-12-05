@@ -1,7 +1,7 @@
 PYTHON := $(shell if [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
 PYTHONPATH_ENV := PYTHONPATH=src
 
-.PHONY: run test bench generate
+.PHONY: run test bench generate docker-check
 
 generate:
 	$(PYTHONPATH_ENV) $(PYTHON) -m voiceaudit.generator --out-dir data
@@ -16,6 +16,10 @@ run: generate
 
 test:
 	$(PYTHONPATH_ENV) $(PYTHON) -m pytest -v tests/
+
+docker-check:
+	docker build -t voiceaudit:check .
+	docker run --rm voiceaudit:check
 
 bench:
 	@echo "Benchmarking will be added in Phase D"
