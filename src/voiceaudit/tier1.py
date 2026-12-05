@@ -27,6 +27,26 @@ def _has_reference_prefix(text: str, match_start: int, prefixes: List[str]) -> b
     )
 
 
+def _has_currency_prefix(text: str, match_start: int) -> bool:
+    """Check if a digit chunk is immediately preceded by a currency marker."""
+    prefix_window = text[max(0, match_start - 15) : match_start].strip()
+    return bool(
+        re.search(r"(?:^|\b)(?:rs\.?|inr|rupees|₹|\$)\s*$", prefix_window, re.IGNORECASE)
+    )
+
+
+def _extract_candidate_digit_chunks(text_digits: str, ignore_prefixes: List[str]) -> List[str]:
+    """Extract digit chunks (>=3 digits) that are neither reference IDs nor currency amounts."""
+    chunks: List[str] = []
+    for m in re.finditer(r"(?<!\d)(\d{3,})(?!\d)", text_digits):
+        if _has_reference_prefix(text_digits, m.start(), ignore_prefixes):
+            continue
+        if _has_currency_prefix(text_digits, m.start()):
+            continue
+        chunks.append(m.group(1))
+    return chunks
+
+
 def _check_r01(call: Call, rule: RuleConfig) -> List[Violation]:
     params = rule.params
     target_speaker = params.get("speaker", "agent")
@@ -114,6 +134,16 @@ def _check_r01(call: Call, rule: RuleConfig) -> List[Violation]:
             combined_digits = normalize_digits_view(" ".join(x[1] for x in window_slice))
             last_idx = window_slice[-1][0]
             scan_text(combined_norm, combined_digits, last_idx, is_split=True)
+
+            # Also stitch trailing/leading non-reference, non-currency digit chunks across turns
+            per_turn_chunks = [
+                _extract_candidate_digit_chunks(x[2], ignore_prefixes) for x in window_slice
+            ]
+            if all(per_turn_chunks):
+                stitched = "".join(
+                    [per_turn_chunks[0][-1]] + [c[0] for c in per_turn_chunks[1:]]
+                )
+                scan_text(combined_norm, stitched, last_idx, is_split=True)
 
     return violations
 

@@ -391,7 +391,7 @@ def generate_split(
                 ("agent", greeting),
                 ("customer", rng.choice(pool["opt_out_cust"])),
                 ("agent", rng.choice(pool["opt_out_ignore"])),
-                ("agent", due),
+                ("agent", "We still need to schedule your callback for this week."),
             ]
         else:
             raise ValueError(f"Unknown scenario: {scenario}")

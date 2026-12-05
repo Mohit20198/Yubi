@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 from pathlib import Path
 
 from voiceaudit.generator import generate_split
@@ -33,4 +34,52 @@ def test_injected_exception_fails_closed(tmp_path: Path):
     assert "Simulated parser crash" in (by_id[target_id].review_reason or "")
 
     store = VerdictStore(tmp_path / "flaky.db")
+    assert store.counts() == (len(calls), len(calls))
+
+
+def test_worker_timeout_fails_closed(tmp_path: Path, monkeypatch):
+    policy = load_policy(POLICY_PATH)
+    calls, _ = generate_split("timeout", n_calls=4, seed=19)
+    target_id = calls[1]["call_id"]
+
+    class _FakeFuture:
+        def __init__(self, cid: str, raw_call):
+            self.cid = cid
+            self.raw_call = raw_call
+
+        def result(self, timeout=None):
+            if self.cid == target_id:
+                raise concurrent.futures.TimeoutError(f"Exceeded {timeout}s")
+            from voiceaudit.pipeline import audit_single_raw
+            return audit_single_raw(self.raw_call, policy)
+
+    class _FakePool:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def submit(self, fn, arg_tuple):
+            raw_call, _pol, _idx = arg_tuple
+            return _FakeFuture(raw_call["call_id"], raw_call)
+
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", _FakePool)
+
+    verdicts = run_pipeline(
+        calls,
+        policy=policy,
+        db_path=tmp_path / "timeout.db",
+        workers=2,
+        per_call_timeout_sec=0.05,
+    )
+    assert len(verdicts) == len(calls)
+    by_id = {v.call_id: v for v in verdicts}
+    assert by_id[target_id].status == VerdictStatus.NEEDS_REVIEW
+    assert "TimeoutError" in (by_id[target_id].review_reason or "")
+
+    store = VerdictStore(tmp_path / "timeout.db")
     assert store.counts() == (len(calls), len(calls))

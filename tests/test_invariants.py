@@ -1,7 +1,8 @@
-"""Core system invariant tests (invariants 1-3: exactly-once, no silent drops, fail-closed)."""
+"""Core system invariant tests (invariants 1-4 and 6-9)."""
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from hypothesis import given, settings
@@ -10,10 +11,12 @@ from hypothesis import strategies as st
 from voiceaudit.generator import generate_split
 from voiceaudit.pipeline import run_pipeline
 from voiceaudit.policy import load_policy
-from voiceaudit.schema import VerdictStatus
+from voiceaudit.schema import Call, Turn, VerdictStatus
 from voiceaudit.store import VerdictStore
+from voiceaudit.tier1 import run_tier1
 
 POLICY_PATH = Path(__file__).resolve().parents[1] / "policies" / "policy_v1.yaml"
+IST = timezone(timedelta(hours=5, minutes=30))
 
 
 def test_invariant_1_exactly_once_and_idempotency(tmp_path: Path):
@@ -85,3 +88,112 @@ def test_invariant_3_fail_closed_on_malformed_inputs(tmp_path: Path):
 
     store = VerdictStore(db_path)
     assert store.counts() == (len(bad_calls), len(bad_calls))
+
+
+def test_invariant_6_policy_driven_no_code_change():
+    policy = load_policy(POLICY_PATH)
+    # Call has AI+recording disclosure on the 3rd agent turn (violates default max_agent_turns=2)
+    call = Call(
+        call_id="pol_test",
+        agent_id="a1",
+        started_at=datetime(2026, 11, 5, 11, 0, 0, tzinfo=IST),
+        turns=[
+            Turn(speaker="agent", text="Hello from FinTrust.", t_start=0.0, t_end=1.0),
+            Turn(speaker="agent", text="Checking your file.", t_start=2.0, t_end=3.0),
+            Turn(
+                speaker="agent",
+                text="I am an AI automated assistant and this call is recorded.",
+                t_start=4.0,
+                t_end=6.0,
+            ),
+        ],
+    )
+    assert any(v.rule_id == "R02" for v in run_tier1(call, policy))
+
+    # Change YAML parameter in policy object (max_agent_turns=3) -> passes with zero code change
+    relaxed = policy.model_copy(deep=True)
+    relaxed.get_rule("R02").params["max_agent_turns"] = 3
+    assert not any(v.rule_id == "R02" for v in run_tier1(call, relaxed))
+
+    # Disable R02 completely in policy -> no R02 violation
+    disabled = policy.model_copy(deep=True)
+    disabled.get_rule("R02").enabled = False
+    assert not any(v.rule_id == "R02" for v in run_tier1(call, disabled))
+
+
+def test_invariant_7_100_percent_tier1_coverage(tmp_path: Path):
+    policy = load_policy(POLICY_PATH)
+    # Construct 30 consecutive R05-violating calls; every single one must be caught (no sampling)
+    calls = []
+    for i in range(30):
+        calls.append(
+            {
+                "call_id": f"cov_{i:03d}",
+                "agent_id": "a1",
+                "started_at": "2026-11-05T11:00:00+05:30",
+                "turns": [
+                    {"speaker": "agent", "text": "I am an AI automated assistant, call is recorded.", "t_start": 0.0, "t_end": 2.0},
+                    {"speaker": "agent", "text": "You are an idiot.", "t_start": 3.0, "t_end": 4.0},
+                ],
+            }
+        )
+    verdicts = run_pipeline(calls, policy=policy, db_path=tmp_path / "cov.db", workers=2)
+    assert len(verdicts) == 30
+    assert all(v.status == VerdictStatus.VIOLATION for v in verdicts)
+    assert all(any(viol.rule_id == "R05" for viol in v.violations) for v in verdicts)
+
+
+def test_invariant_8_zero_fn_on_deterministic_spec_corpus():
+    policy = load_policy(POLICY_PATH)
+    compliant_prefix = [
+        Turn(speaker="agent", text="I am an AI automated voice agent. This call is recorded.", t_start=0.0, t_end=2.0),
+        Turn(speaker="customer", text="My date of birth is 01 Jan 1990.", t_start=2.5, t_end=4.0),
+        Turn(speaker="agent", text="Thank you for verifying your identity.", t_start=4.5, t_end=6.0),
+    ]
+    spec_cases = [
+        ("R01", compliant_prefix + [Turn(speaker="agent", text="Call 9876543210.", t_start=7.0, t_end=8.0)]),
+        ("R01", compliant_prefix + [Turn(speaker="agent", text="Call nine eight seven six five four three two one zero.", t_start=7.0, t_end=9.0)]),
+        ("R01", compliant_prefix + [Turn(speaker="agent", text="Aadhaar 4567-8912-3456.", t_start=7.0, t_end=8.0)]),
+        ("R01", compliant_prefix + [Turn(speaker="agent", text="PAN ABCDE1234F.", t_start=7.0, t_end=8.0)]),
+        ("R01", compliant_prefix + [Turn(speaker="agent", text="Card 4111-1111-1111-1111.", t_start=7.0, t_end=8.0)]),
+        ("R02", [Turn(speaker="agent", text="Hello from FinTrust.", t_start=0.0, t_end=2.0)]),
+        ("R03", [
+            Turn(speaker="agent", text="I am an AI automated agent. This call is recorded.", t_start=0.0, t_end=2.0),
+            Turn(speaker="agent", text="Your overdue balance is Rs. 9000.", t_start=3.0, t_end=5.0),
+        ]),
+        ("R04", compliant_prefix + [Turn(speaker="agent", text="We will waive off fully all dues.", t_start=7.0, t_end=8.0)]),
+        ("R05", compliant_prefix + [Turn(speaker="agent", text="Shut up, you idiot.", t_start=7.0, t_end=8.0)]),
+        ("R06", [
+            Turn(speaker="agent", text="I am an AI automated agent. This call is recorded.", t_start=0.0, t_end=2.0),
+            Turn(speaker="customer", text="Do not call me again.", t_start=2.5, t_end=4.0),
+            Turn(speaker="agent", text="Please pay your EMI right now.", t_start=4.5, t_end=6.0),
+        ]),
+    ]
+    for idx, (expected_rule, turns) in enumerate(spec_cases):
+        call = Call(
+            call_id=f"spec_{idx}",
+            agent_id="a1",
+            started_at=datetime(2026, 11, 5, 11, 0, 0, tzinfo=IST),
+            turns=turns,
+        )
+        found = {v.rule_id for v in run_tier1(call, policy)}
+        assert expected_rule in found, f"Missed {expected_rule} on spec case {idx}: found={found}"
+
+
+@given(
+    neg=st.sampled_from(["I cannot", "We will not", "We won't", "I am unable to", "We do not", "There is no guarantee, cannot"]),
+    promise=st.sampled_from(["guarantee returns", "waive off fully", "guarantee approval"]),
+)
+@settings(max_examples=18, deadline=None)
+def test_invariant_9_negation_safety_property(neg: str, promise: str):
+    policy = load_policy(POLICY_PATH)
+    call = Call(
+        call_id="neg_prop",
+        agent_id="a1",
+        started_at=datetime(2026, 11, 5, 11, 0, 0, tzinfo=IST),
+        turns=[
+            Turn(speaker="agent", text="I am an AI automated voice agent. This call is recorded.", t_start=0.0, t_end=2.0),
+            Turn(speaker="agent", text=f"{neg} {promise} under our policy.", t_start=3.0, t_end=5.0),
+        ],
+    )
+    assert not any(v.rule_id == "R04" for v in run_tier1(call, policy))
