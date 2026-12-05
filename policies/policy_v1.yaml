@@ -118,7 +118,7 @@ rules:
     params:
       verification_patterns:
         - "\\bverif(?:ied|ication)\\b"
-        - "confirm(?:ed)? your (?:date of birth|dob|identity|otp|pan|last four)"
+        - "confirmed your (?:date of birth|dob|identity|otp|pan|last four)"
         - "thank you for verifying"
         - "thank you for confirming"
         - "identity is confirmed"
@@ -160,6 +160,8 @@ rules:
         - "no guarantee"
         - "not possible"
         - "cannot promise"
+        - "nor"
+        - "neither"
         - "nahi kar sakte"
         - "nahi de sakte"
       promise_patterns:

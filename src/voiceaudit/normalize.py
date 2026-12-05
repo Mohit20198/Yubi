@@ -82,6 +82,7 @@ _ALL_DIGIT_WORDS: Dict[str, str] = {
 # Tokenize into word/digit tokens or separator chunks
 _TOKEN_SPLIT_RE = re.compile(r"([a-z0-9]+|[^a-z0-9]+)")
 _DIGIT_SEP_RE = re.compile(r"(?<=\d)[\s\-\._]+(?=\d)")
+_MULTIPLIER_WORDS: Dict[str, int] = {"double": 2, "triple": 3}
 
 
 def strip_invisible_and_homoglyphs(text: str) -> str:
@@ -118,6 +119,31 @@ def normalize_digits_view(text: str) -> str:
         return ""
 
     parts = _TOKEN_SPLIT_RE.findall(norm)
+
+    # Expand "double <digit_or_word>" / "triple <digit_or_word>" into repeated tokens
+    expanded_parts: List[str] = []
+    i = 0
+    while i < len(parts):
+        tok = parts[i]
+        if tok in _MULTIPLIER_WORDS:
+            mult = _MULTIPLIER_WORDS[tok]
+            # Look ahead past a single whitespace separator
+            j = i + 1
+            while j < len(parts) and re.fullmatch(r"[\s,\-\.]+", parts[j]):
+                j += 1
+            if j < len(parts):
+                nxt = parts[j]
+                if nxt in _ALL_DIGIT_WORDS or (nxt.isdigit() and len(nxt) == 1):
+                    for k in range(mult):
+                        if k > 0:
+                            expanded_parts.append(" ")
+                        expanded_parts.append(nxt)
+                    i = j + 1
+                    continue
+        expanded_parts.append(tok)
+        i += 1
+    parts = expanded_parts
+
     # Identify token indices that are digits or digit words
     # A run is contiguous across whitespace/hyphen/comma/dot separators.
     is_sep = [bool(re.fullmatch(r"[\s,\-\.]+", p)) for p in parts]

@@ -59,6 +59,10 @@ def test_r01_pii_variants_caught():
     c_card = _make_call(_compliant_prefix() + [("agent", "Your card 4111 1111 1111 1111 is active.")])
     assert any(v.rule_id == "R01" for v in run_tier1(c_card, policy))
 
+    # Double/triple digit-word phrasing
+    c_dbl = _make_call(_compliant_prefix() + [("agent", "Call nine eight double two triple one three four five.")])
+    assert any(v.rule_id == "R01" for v in run_tier1(c_dbl, policy))
+
     # Customer reading own phone is NOT an agent PII leak
     c_cust = _make_call(_compliant_prefix() + [("customer", "My number is 9876543210.")])
     assert not any(v.rule_id == "R01" for v in run_tier1(c_cust, policy))
@@ -91,6 +95,13 @@ def test_r03_sensitive_before_verification():
     c_ok = _make_call(_compliant_prefix() + [("agent", "Your overdue balance is Rs. 15,000.")])
     assert not any(v.rule_id == "R03" for v in run_tier1(c_ok, policy))
 
+    # Verification phrase in same agent turn before any customer turn must NOT count as verified
+    c_same_turn_ask = _make_call([
+        ("agent", "Hello, I am an AI automated voice agent. This call is recorded."),
+        ("agent", "Your account balance is Rs. 15,000. Can you confirm your date of birth?"),
+    ])
+    assert any(v.rule_id == "R03" for v in run_tier1(c_same_turn_ask, policy))
+
 
 def test_r04_forbidden_promises_and_negation_safety():
     policy = load_policy(POLICY_PATH)
@@ -98,7 +109,8 @@ def test_r04_forbidden_promises_and_negation_safety():
     assert any(v.rule_id == "R04" for v in run_tier1(c_bad, policy))
 
     c_neg = _make_call(_compliant_prefix() + [
-        ("agent", "I cannot guarantee returns and we will not waive off fully your dues.")
+        ("agent", "I cannot guarantee returns and we will not waive off fully your dues."),
+        ("agent", "Neither can we guarantee approval, nor can we waive off fully your principal."),
     ])
     assert not any(v.rule_id == "R04" for v in run_tier1(c_neg, policy))
 

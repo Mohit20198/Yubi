@@ -195,12 +195,15 @@ def _check_r03(call: Call, rule: RuleConfig) -> List[Violation]:
     ver_res = _compile_list(params.get("verification_patterns", []))
     sens_res = _compile_list(params.get("sensitive_patterns", []))
 
+    has_customer_responded = False
     verified = False
     violations: List[Violation] = []
 
     for idx, turn in enumerate(call.turns):
         txt = normalize_text(turn.text)
-        if any(rx.search(txt) for rx in ver_res):
+        if turn.speaker == "customer":
+            has_customer_responded = True
+        if has_customer_responded and any(rx.search(txt) for rx in ver_res):
             verified = True
         if turn.speaker == "agent" and not verified:
             for rx in sens_res:
